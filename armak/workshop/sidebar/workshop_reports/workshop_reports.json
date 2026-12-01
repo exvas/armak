@@ -1,6 +1,6 @@
 {
  "app": "armak",
- "creation": "2026-11-03 12:57:46.402703",
+ "creation": "2026-12-01 08:13:09.341955",
  "docstatus": 0,
  "doctype": "Sidebar",
  "header_icon": "chart-column",
@@ -181,7 +181,7 @@
    "type": "Link"
   }
  ],
- "modified": "2026-11-03 12:57:46.402703",
+ "modified": "2026-12-01 08:13:09.341955",
  "modified_by": "Administrator",
  "module": "Workshop",
  "name": "Workshop Reports",

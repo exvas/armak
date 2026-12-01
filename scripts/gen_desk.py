@@ -23,8 +23,9 @@ SPEC = {
 			"module": "Workshop",
 			"icon": "wrench",
 			"items": [
-				("workspace", "Home", "Workshop", "home"),
-				("page", "Workshop Board", "workshop-board", "layout-dashboard"),
+				("page", "Dashboard", "workshop-dashboard", "layout-dashboard"),
+				("page", "Workshop Board", "workshop-board", "square-kanban"),
+				("url", "New Repair Order", "/app/repair-order/new", "circle-plus"),
 				("doctype", "Repair Order", "Repair Order", "clipboard-list"),
 				("doctype", "Gun", "Gun", "crosshair"),
 				("doctype", "Customer", "Customer", "users"),
