@@ -6,6 +6,8 @@ company (and branch) over a period, each section shown only to users with the ri
 
 import frappe
 from frappe import _
+from frappe.query_builder import Case, DocType
+from frappe.query_builder.functions import Avg, Count, IfNull, Sum
 from frappe.utils import add_days, add_months, date_diff, flt, get_first_day, getdate, now_datetime, nowdate
 
 from armak.workshop.dashboard import OPEN_STATUSES, WORKING_STATUSES, get_low_stock
@@ -85,37 +87,42 @@ def period_range(period, today=None):
 	return get_first_day(today), today
 
 
-def _has_branch(doctype):
-	return frappe.get_meta(doctype).has_field("branch")
+def _in_period(field, ctx):
+	"""`field` (a date or datetime) on a day of the period."""
+	return (field >= ctx.start) & (field < add_days(ctx.end, 1))
 
 
-def _branch_sql(doctype, ctx, alias):
-	return f" and {alias}.branch = %(branch)s" if ctx.branch and _has_branch(doctype) else ""
+def _company_rows(table, doctype, ctx, branch=True):
+	"""Submitted rows of `table` for the company, and the branch when the doctype has one."""
+	q = frappe.qb.from_(table).where((table.docstatus == 1) & (table.company == ctx.company))
+	if branch and ctx.branch and frappe.get_meta(doctype).has_field("branch"):
+		q = q.where(table.branch == ctx.branch)
+	return q
 
 
 # ------------------------------------------------------------ sales
 
-_CHANNEL_SQL = """
-	case
-		when ifnull(si.armak_repair_order, '') != '' then 'workshop'
-		when si.is_pos = 1 then 'counter'
-		else 'other'
-	end
-"""
+SI = DocType("Sales Invoice")
+CHANNEL = (
+	Case()
+	.when(IfNull(SI.armak_repair_order, "") != "", "workshop")
+	.when(SI.is_pos == 1, "counter")
+	.else_("other")
+)
 
 
 def sales_summary(ctx):
-	rows = frappe.db.sql(
-		f"""
-		select {_CHANNEL_SQL} as channel, sum(si.base_net_total) as net, sum(si.base_grand_total) as gross,
-			sum(si.is_return = 0) as invoices
-		from `tabSales Invoice` si
-		where si.docstatus = 1 and si.company = %(company)s and si.posting_date between %(start)s and %(end)s
-			{_branch_sql("Sales Invoice", ctx, "si")}
-		group by channel
-		""",
-		ctx,
-		as_dict=True,
+	rows = (
+		_company_rows(SI, "Sales Invoice", ctx)
+		.where(_in_period(SI.posting_date, ctx))
+		.select(
+			CHANNEL.as_("channel"),
+			Sum(SI.base_net_total).as_("net"),
+			Sum(SI.base_grand_total).as_("gross"),
+			Sum(Case().when(SI.is_return == 0, 1).else_(0)).as_("invoices"),
+		)
+		.groupby(CHANNEL)
+		.run(as_dict=True)
 	)
 	by_channel = {c: {"net": 0.0, "gross": 0.0, "invoices": 0} for c in CHANNELS}
 	for r in rows:
@@ -129,31 +136,25 @@ def sales_summary(ctx):
 
 
 def sales_total(ctx, start, end):
-	return flt(
-		frappe.db.sql(
-			f"""
-			select sum(si.base_net_total) from `tabSales Invoice` si
-			where si.docstatus = 1 and si.company = %(company)s and si.posting_date between %(start)s and %(end)s
-				{_branch_sql("Sales Invoice", ctx, "si")}
-			""",
-			{**ctx, "start": start, "end": end},
-		)[0][0]
+	period = frappe._dict(ctx, start=start, end=end)
+	row = (
+		_company_rows(SI, "Sales Invoice", period)
+		.where(_in_period(SI.posting_date, period))
+		.select(Sum(SI.base_net_total))
+		.run()
 	)
+	return flt(row[0][0])
 
 
 def sales_by_month(ctx, months=12):
 	first = add_months(get_first_day(nowdate()), -(months - 1))
-	rows = frappe.db.sql(
-		f"""
-		select date_format(si.posting_date, '%%Y-%%m') as month, {_CHANNEL_SQL} as channel,
-			sum(si.base_net_total) as net
-		from `tabSales Invoice` si
-		where si.docstatus = 1 and si.company = %(company)s and si.posting_date >= %(first)s
-			{_branch_sql("Sales Invoice", ctx, "si")}
-		group by month, channel
-		""",
-		{**ctx, "first": first},
-		as_dict=True,
+	month = frappe.qb.functions("DATE_FORMAT", SI.posting_date, "%Y-%m")
+	rows = (
+		_company_rows(SI, "Sales Invoice", ctx)
+		.where(SI.posting_date >= first)
+		.select(month.as_("month"), CHANNEL.as_("channel"), Sum(SI.base_net_total).as_("net"))
+		.groupby(month, CHANNEL)
+		.run(as_dict=True)
 	)
 	labels = [add_months(first, i).strftime("%Y-%m") for i in range(months)]
 	values = {c: dict.fromkeys(labels, 0.0) for c in CHANNELS}
@@ -164,32 +165,25 @@ def sales_by_month(ctx, months=12):
 
 
 def top_customers(ctx, limit=6):
-	return frappe.db.sql(
-		f"""
-		select si.customer, si.customer_name, sum(si.base_net_total) as net, count(*) as invoices
-		from `tabSales Invoice` si
-		where si.docstatus = 1 and si.company = %(company)s and si.posting_date between %(start)s and %(end)s
-			{_branch_sql("Sales Invoice", ctx, "si")}
-		group by si.customer, si.customer_name
-		having net > 0
-		order by net desc
-		limit {int(limit)}
-		""",
-		ctx,
-		as_dict=True,
+	net = Sum(SI.base_net_total)
+	return (
+		_company_rows(SI, "Sales Invoice", ctx)
+		.where(_in_period(SI.posting_date, ctx))
+		.select(SI.customer, SI.customer_name, net.as_("net"), Count(SI.name).as_("invoices"))
+		.groupby(SI.customer, SI.customer_name)
+		.having(net > 0)
+		.orderby(net, order=frappe.qb.desc)
+		.limit(limit)
+		.run(as_dict=True)
 	)
 
 
 def outstanding(ctx):
-	row = frappe.db.sql(
-		f"""
-		select sum(si.outstanding_amount) as amount, count(*) as invoices
-		from `tabSales Invoice` si
-		where si.docstatus = 1 and si.company = %(company)s and si.outstanding_amount > 0
-			{_branch_sql("Sales Invoice", ctx, "si")}
-		""",
-		ctx,
-		as_dict=True,
+	row = (
+		_company_rows(SI, "Sales Invoice", ctx)
+		.where(SI.outstanding_amount > 0)
+		.select(Sum(SI.outstanding_amount).as_("amount"), Count(SI.name).as_("invoices"))
+		.run(as_dict=True)
 	)[0]
 	return {"amount": flt(row.amount), "invoices": int(row.invoices or 0)}
 
@@ -202,44 +196,34 @@ def collections_by_mode(ctx):
 	POS invoices (less their change, which leaves the drawer as cash)."""
 	modes = {}
 	if frappe.has_permission("Payment Entry"):
-		for r in frappe.db.sql(
-			f"""
-			select ifnull(pe.mode_of_payment, %(unknown)s) as mode, sum(pe.base_received_amount) as amount
-			from `tabPayment Entry` pe
-			where pe.docstatus = 1 and pe.payment_type = 'Receive' and pe.party_type = 'Customer'
-				and pe.company = %(company)s and pe.posting_date between %(start)s and %(end)s
-				{_branch_sql("Payment Entry", ctx, "pe")}
-			group by mode
-			""",
-			{**ctx, "unknown": _("Other")},
-			as_dict=True,
+		pe = DocType("Payment Entry")
+		mode = IfNull(pe.mode_of_payment, _("Other"))
+		for r in (
+			_company_rows(pe, "Payment Entry", ctx)
+			.where(
+				(pe.payment_type == "Receive")
+				& (pe.party_type == "Customer")
+				& _in_period(pe.posting_date, ctx)
+			)
+			.select(mode.as_("mode"), Sum(pe.base_received_amount).as_("amount"))
+			.groupby(mode)
+			.run(as_dict=True)
 		):
 			modes[r.mode] = modes.get(r.mode, 0.0) + flt(r.amount)
 	if frappe.has_permission("Sales Invoice"):
-		branch = _branch_sql("Sales Invoice", ctx, "si")
-		for r in frappe.db.sql(
-			f"""
-			select sip.mode_of_payment as mode, sum(sip.base_amount) as amount
-			from `tabSales Invoice Payment` sip
-			join `tabSales Invoice` si on si.name = sip.parent
-			where si.docstatus = 1 and si.is_pos = 1 and si.company = %(company)s
-				and si.posting_date between %(start)s and %(end)s {branch}
-			group by sip.mode_of_payment
-			""",
-			ctx,
-			as_dict=True,
+		sip = DocType("Sales Invoice Payment")
+		pos = _company_rows(SI, "Sales Invoice", ctx).where(
+			(SI.is_pos == 1) & _in_period(SI.posting_date, ctx)
+		)
+		for r in (
+			pos.join(sip)
+			.on(sip.parent == SI.name)
+			.select(sip.mode_of_payment.as_("mode"), Sum(sip.base_amount).as_("amount"))
+			.groupby(sip.mode_of_payment)
+			.run(as_dict=True)
 		):
 			modes[r.mode] = modes.get(r.mode, 0.0) + flt(r.amount)
-		change = flt(
-			frappe.db.sql(
-				f"""
-				select sum(si.base_change_amount) from `tabSales Invoice` si
-				where si.docstatus = 1 and si.is_pos = 1 and si.company = %(company)s
-					and si.posting_date between %(start)s and %(end)s {branch}
-				""",
-				ctx,
-			)[0][0]
-		)
+		change = flt(pos.select(Sum(SI.base_change_amount)).run()[0][0])
 		if change:
 			modes["Cash"] = modes.get("Cash", 0.0) - change
 	rows = [{"mode": m, "amount": a} for m, a in modes.items() if flt(a)]
@@ -249,55 +233,60 @@ def collections_by_mode(ctx):
 
 # ------------------------------------------------------------ workshop
 
+RO = DocType("Repair Order")
+
 
 def workshop_summary(ctx, show_profit):
-	branch = " and ro.branch = %(branch)s" if ctx.branch else ""
 	now = now_datetime()
-	open_rows = frappe.db.sql(
-		f"""
-		select ro.name, ro.status, ro.customer_name, ro.mobile_no, ro.gun, ro.expected_delivery,
-			ro.balance, ro.customer_notified_on, ro.notified_via
-		from `tabRepair Order` ro
-		where ro.docstatus = 1 and ro.company = %(company)s and ro.status in %(open)s {branch}
-		order by ro.expected_delivery
-		""",
-		{**ctx, "open": OPEN_STATUSES},
-		as_dict=True,
+	open_rows = (
+		_company_rows(RO, "Repair Order", ctx)
+		.where(RO.status.isin(OPEN_STATUSES))
+		.select(
+			RO.name,
+			RO.status,
+			RO.customer_name,
+			RO.mobile_no,
+			RO.gun,
+			RO.expected_delivery,
+			RO.balance,
+			RO.customer_notified_on,
+			RO.notified_via,
+		)
+		.orderby(RO.expected_delivery)
+		.run(as_dict=True)
 	)
 	for r in open_rows:
 		r.late = r.status in WORKING_STATUSES and r.expected_delivery and r.expected_delivery < now
 	pipeline = {s: sum(1 for r in open_rows if r.status == s) for s in OPEN_STATUSES}
 
-	period = frappe.db.sql(
-		f"""
-		select
-			sum(ro.posting_date between %(start)s and %(end)s) as received,
-			sum(ro.status = 'Delivered' and date(ro.delivered_on) between %(start)s and %(end)s) as delivered,
-			avg(case when ro.status = 'Delivered' and date(ro.delivered_on) between %(start)s and %(end)s
-				then datediff(ro.delivered_on, ro.posting_date) end) as turnaround,
-			sum(case when ro.status = 'Delivered' and date(ro.delivered_on) between %(start)s and %(end)s
-				then ro.profit else 0 end) as profit,
-			sum(case when ro.status = 'Delivered' and date(ro.delivered_on) between %(start)s and %(end)s
-				then ro.material_cost else 0 end) as material_cost
-		from `tabRepair Order` ro
-		where ro.docstatus = 1 and ro.company = %(company)s {branch}
-		""",
-		ctx,
-		as_dict=True,
+	delivered = (RO.status == "Delivered") & _in_period(RO.delivered_on, ctx)
+	period = (
+		_company_rows(RO, "Repair Order", ctx)
+		.select(
+			Sum(Case().when(_in_period(RO.posting_date, ctx), 1).else_(0)).as_("received"),
+			Sum(Case().when(delivered, 1).else_(0)).as_("delivered"),
+			Avg(
+				Case().when(delivered, frappe.qb.functions("DATEDIFF", RO.delivered_on, RO.posting_date))
+			).as_("turnaround"),
+			Sum(Case().when(delivered, RO.profit).else_(0)).as_("profit"),
+			Sum(Case().when(delivered, RO.material_cost).else_(0)).as_("material_cost"),
+		)
+		.run(as_dict=True)
 	)[0]
-	services = frappe.db.sql(
-		f"""
-		select coalesce(ros.item_name, ros.service_item) as service, sum(ros.amount) as amount, count(*) as jobs
-		from `tabRepair Order Service` ros
-		join `tabRepair Order` ro on ro.name = ros.parent and ros.parenttype = 'Repair Order'
-		where ro.docstatus = 1 and ro.status = 'Delivered' and ro.company = %(company)s
-			and date(ro.delivered_on) between %(start)s and %(end)s {branch}
-		group by service
-		order by amount desc
-		limit 8
-		""",
-		ctx,
-		as_dict=True,
+
+	ros = DocType("Repair Order Service")
+	service = IfNull(ros.item_name, ros.service_item)
+	amount = Sum(ros.amount)
+	services = (
+		_company_rows(RO, "Repair Order", ctx)
+		.join(ros)
+		.on((ros.parent == RO.name) & (ros.parenttype == "Repair Order"))
+		.where(delivered)
+		.select(service.as_("service"), amount.as_("amount"), Count(ros.name).as_("jobs"))
+		.groupby(service)
+		.orderby(amount, order=frappe.qb.desc)
+		.limit(8)
+		.run(as_dict=True)
 	)
 	summary = {
 		"pipeline": pipeline,
@@ -321,19 +310,16 @@ def workshop_summary(ctx, show_profit):
 
 
 def production_by_product(ctx):
-	branch = " and pe.branch = %(branch)s" if ctx.branch else ""
-	rows = frappe.db.sql(
-		f"""
-		select pe.item_code, pe.item_name, pe.uom, sum(pe.qty) as qty, count(*) as batches
-		from `tabProduction Entry` pe
-		where pe.docstatus = 1 and pe.company = %(company)s and pe.posting_date between %(start)s and %(end)s
-			{branch}
-		group by pe.item_code, pe.item_name, pe.uom
-		order by qty desc
-		limit 8
-		""",
-		ctx,
-		as_dict=True,
+	pe = DocType("Production Entry")
+	qty = Sum(pe.qty)
+	rows = (
+		_company_rows(pe, "Production Entry", ctx)
+		.where(_in_period(pe.posting_date, ctx))
+		.select(pe.item_code, pe.item_name, pe.uom, qty.as_("qty"), Count(pe.name).as_("batches"))
+		.groupby(pe.item_code, pe.item_name, pe.uom)
+		.orderby(qty, order=frappe.qb.desc)
+		.limit(8)
+		.run(as_dict=True)
 	)
 	return {"total": sum(flt(r.qty) for r in rows), "by_product": rows}
 
