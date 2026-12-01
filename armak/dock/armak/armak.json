@@ -1,6 +1,6 @@
 {
  "app": "armak",
- "creation": "2026-11-03 12:57:46.402703",
+ "creation": "2026-12-01 08:13:09.341955",
  "docstatus": 0,
  "doctype": "Dock",
  "idx": 0,
@@ -30,7 +30,7 @@
    "title": "Workshop Setup"
   }
  ],
- "modified": "2026-11-03 12:57:46.402703",
+ "modified": "2026-12-01 08:13:09.341955",
  "modified_by": "Administrator",
  "name": "armak",
  "owner": "Administrator",

@@ -361,7 +361,7 @@ class WorkshopBoard {
 				<a href="/app/repair-order?status=Ready%20for%20Delivery">${__("Ready for Pickup list")}</a>
 				<a href="/app/query-report/Repair Order Profit">${__("Profit per Job")}</a>
 				<a href="/app/query-report/Workshop Material Consumption">${__("Material Consumption")}</a>
-				<a href="/app/workshop">${__("Workshop Dashboard")}</a>
+				<a href="/app/workshop-dashboard">${__("Dashboard")}</a>
 			</div>`);
 	}
 }

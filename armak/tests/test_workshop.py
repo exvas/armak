@@ -496,3 +496,39 @@ class TestRepairOrder(FrappeTestCase):
 		html = frappe.get_print("Gun", "_T-GUN-1", print_format="Gun Card")
 		for text in ("_Test Gun Owner", OWNER_MOBILE, "_T-12345", "_T-GUN-1", "data:image/png;base64,"):
 			self.assertIn(text, html)
+
+	def test_dashboard_page(self):
+		from armak.workshop.page.workshop_dashboard.workshop_dashboard import get_dashboard, period_range
+
+		order = self.make_order()
+		order.submit()
+		order.receive_advance(5, "Cash")
+		order.reload()
+		order.mark_ready()
+		order.reload()
+		order.deliver("Cash", order.balance)
+		order.reload()
+		net = flt(frappe.db.get_value("Sales Invoice", order.sales_invoice, "base_net_total"))
+
+		d = get_dashboard(company=COMPANY, branch=BRANCH, period="today")
+		self.assertEqual(d["company"], COMPANY)
+		self.assertTrue({"sales", "collections", "workshop", "stock"} <= set(d["sections"]))
+		self.assertGreaterEqual(d["sales"]["by_channel"]["workshop"]["net"], net)
+		self.assertGreaterEqual(d["collections"]["total"], flt(order.grand_total))
+		self.assertIn("Cash", [r["mode"] for r in d["collections"]["by_mode"]])
+		self.assertGreaterEqual(d["workshop"]["delivered"], 1)
+		self.assertIn("profit", d["workshop"])  # Administrator may see profit
+		self.assertEqual(len(d["sales_by_month"]["labels"]), 12)
+
+		# a period's start never lies after today, and a week starts on Monday
+		start, end = period_range("week", "2026-12-03")
+		self.assertEqual((str(start), str(end)), ("2026-11-30", "2026-12-03"))
+		start, _end = period_range("quarter", "2026-12-03")
+		self.assertEqual(str(start), "2026-10-01")
+
+		# a tailor sees production, never sales or money
+		frappe.set_user(make_user(TAILOR_USER, "Workshop Tailor"))
+		d = get_dashboard(company=COMPANY, period="month")
+		self.assertNotIn("sales", d["sections"])
+		self.assertNotIn("sales", d)
+		self.assertNotIn("collections", d["sections"])
